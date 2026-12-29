@@ -7,16 +7,16 @@ use thiserror::Error;
 use url::Url;
 use winnow::{
     Parser,
-    ascii::{line_ending, space1},
-    combinator::{delimited, preceded, repeat, separated, terminated},
+    ascii::{line_ending, space0, space1},
+    combinator::{alt, delimited, opt, preceded, repeat, separated, terminated},
     error::{ModalResult, ParserError},
     seq,
-    token::{rest, take_till},
+    token::{rest, take_till, take_until},
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Readme {
-    pub(crate) badges: Vec<Badge>,
+    badges: Vec<BadgeLine>,
     pub(crate) links: Vec<Link>,
     pub(crate) text: String,
 }
@@ -31,38 +31,50 @@ impl Readme {
         None
     }
 
-    pub(crate) fn set_repostatus_badge(&mut self, badge: Badge) {
-        match self
+    pub(crate) fn set_repostatus_badge(&mut self, new_badge: Badge) {
+        if let Some(BadgeLine::Badge { badge, .. }) = self
             .badges
-            .iter()
-            .position(|badge| matches!(badge.kind(), Some(BadgeKind::Repostatus(_))))
+            .iter_mut()
+            .find(|line| matches!(line.kind(), Some(BadgeKind::Repostatus(_))))
         {
-            Some(i) => self.badges[i] = badge,
-            None => self.badges.insert(0, badge),
+            *badge = new_badge;
+        } else {
+            let pos = self
+                .badges
+                .iter()
+                .position(BadgeLine::is_badge)
+                .unwrap_or(0);
+            self.badges.insert(pos, new_badge.into());
         }
     }
 
     pub(crate) fn set_msrv(&mut self, msrv: RustVersion) {
         let url = format!("https://img.shields.io/badge/MSRV-{msrv}-orange");
-        if let Some(i) = self
+        if let Some(BadgeLine::Badge { badge, .. }) = self
             .badges
-            .iter()
-            .position(|badge| badge.kind() == Some(BadgeKind::Msrv))
+            .iter_mut()
+            .find(|line| line.kind() == Some(BadgeKind::Msrv))
         {
-            self.badges[i].url = url;
+            badge.url = url;
         } else {
             let pos = self
                 .badges
                 .iter()
-                .position(|badge| badge.kind() == Some(BadgeKind::License))
-                .unwrap_or(self.badges.len());
+                .position(|line| line.kind() == Some(BadgeKind::License))
+                .unwrap_or_else(|| {
+                    self.badges
+                        .iter()
+                        .rposition(BadgeLine::is_badge)
+                        .map_or(0, |i| i + 1)
+                });
             self.badges.insert(
                 pos,
                 Badge {
                     url,
                     alt: "Minimum Supported Rust Version".into(),
                     target: "https://www.rust-lang.org".into(),
-                },
+                }
+                .into(),
             );
         }
     }
@@ -127,8 +139,13 @@ impl FromStr for Readme {
 
 impl fmt::Display for Readme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for badge in &self.badges {
-            writeln!(f, "{badge}")?;
+        for line in &self.badges {
+            match line {
+                BadgeLine::Badge { badge, comment } => {
+                    writeln!(f, "{badge}{}", comment.as_deref().unwrap_or_default())?;
+                }
+                BadgeLine::Comment(comment) => writeln!(f, "{comment}")?,
+            }
         }
         writeln!(f)?;
         if !self.links.is_empty() {
@@ -152,16 +169,44 @@ impl fmt::Display for Readme {
 pub(crate) struct ParseReadmeError;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum BadgeLine {
+    Badge {
+        #[serde(flatten)]
+        badge: Badge,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    Comment(String),
+}
+
+impl BadgeLine {
+    fn is_badge(&self) -> bool {
+        matches!(self, Self::Badge { .. })
+    }
+
+    fn kind(&self) -> Option<BadgeKind> {
+        match self {
+            Self::Badge { badge, .. } => BadgeKind::for_url(&badge.url),
+            Self::Comment(_) => None,
+        }
+    }
+}
+
+impl From<Badge> for BadgeLine {
+    fn from(badge: Badge) -> Self {
+        Self::Badge {
+            badge,
+            comment: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Badge {
     pub(crate) url: String,
     pub(crate) alt: String,
     pub(crate) target: String,
-}
-
-impl Badge {
-    pub(crate) fn kind(&self) -> Option<BadgeKind> {
-        BadgeKind::for_url(&self.url)
-    }
 }
 
 impl fmt::Display for Badge {
@@ -273,8 +318,12 @@ struct Image {
 }
 
 fn parse_readme(input: &mut &str) -> ModalResult<Readme> {
-    let badges =
-        terminated(repeat(1.., terminated(badge, line_ending)), line_ending).parse_next(input)?;
+    let badges: Vec<BadgeLine> = terminated(
+        repeat(1.., terminated(badge_line, line_ending))
+            .verify(|lines: &[BadgeLine]| lines.iter().any(BadgeLine::is_badge)),
+        line_ending,
+    )
+    .parse_next(input)?;
     let (links, text) = if input.lines().next().is_some_and(has_link_separator) {
         seq!(
             separated(1.., link, (space1, '|', space1)),
@@ -297,6 +346,22 @@ fn parse_readme(input: &mut &str) -> ModalResult<Readme> {
 fn has_link_separator(s: &str) -> bool {
     s.match_indices('|')
         .any(|(i, _)| s[..i].ends_with([' ', '\t']) && s[(i + 1)..].starts_with([' ', '\t']))
+}
+
+fn badge_line(input: &mut &str) -> ModalResult<BadgeLine> {
+    alt((
+        (badge, opt(comments)).map(|(badge, comment)| BadgeLine::Badge { badge, comment }),
+        comments.map(BadgeLine::Comment),
+    ))
+    .parse_next(input)
+}
+
+fn comments(input: &mut &str) -> ModalResult<String> {
+    let comment = (space0, "<!--", take_until(0.., "-->"), "-->", space0);
+    repeat::<_, _, (), _, _>(1.., comment)
+        .take()
+        .map(String::from)
+        .parse_next(input)
 }
 
 fn badge(input: &mut &str) -> ModalResult<Badge> {
@@ -361,6 +426,85 @@ mod tests {
         assert_eq!(iter.next().and_then(|b| b.kind()), Some(BadgeKind::Msrv));
         assert_eq!(iter.next().and_then(|b| b.kind()), Some(BadgeKind::License));
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn trailing_comments_survive_badge_updates() {
+        let src = concat!(
+            "[![Status](https://www.repostatus.org/badges/latest/wip.svg)](status)",
+            " <!-- [![Old CI](old.svg)](old) -->\n",
+            "[![MSRV](https://img.shields.io/badge/MSRV-1.70-orange)](rust)",
+            "  <!-- minimum version --> <!-- keep -->\n\n",
+            "Description\n",
+        );
+        let mut readme = src.parse::<Readme>().unwrap();
+        assert_eq!(readme.to_string(), src);
+        assert_eq!(readme.repostatus(), Some(Repostatus::Wip));
+        readme.set_repostatus_badge(Badge {
+            alt: "Status".into(),
+            url: "https://www.repostatus.org/badges/latest/active.svg".into(),
+            target: "status".into(),
+        });
+        readme.set_msrv("1.80".parse().unwrap());
+        assert_eq!(
+            readme.to_string(),
+            src.replace("wip", "active").replace("1.70", "1.80")
+        );
+    }
+
+    #[test]
+    fn comments_in_badge_section() {
+        let src = concat!(
+            "<!-- badges: start -->\n",
+            "[![CI](ci.svg)](ci)\n",
+            "<!--\n",
+            "[![Status](https://www.repostatus.org/badges/latest/wip.svg)](status)\n",
+            "-->\n",
+            "[![MSRV](https://img.shields.io/badge/MSRV-1.70-orange)](rust)\n",
+            "<!-- badges: end -->\n\n",
+            "[GitHub](repo) | [Issues](issues)\n\n",
+            "Project description\n",
+        );
+        let mut readme = src.parse::<Readme>().unwrap();
+        assert_eq!(readme.to_string(), src);
+        assert_eq!(readme.repostatus(), None);
+        assert_eq!(readme.links.len(), 2);
+        readme.set_msrv("1.80".parse().unwrap());
+        assert_eq!(readme.to_string(), src.replace("1.70", "1.80"));
+    }
+
+    #[test]
+    fn insert_badges_between_comments() {
+        let src = concat!(
+            "<!-- badges: start -->\n",
+            "[![CI](ci.svg)](ci)\n",
+            "<!-- badges: end -->\n\n",
+            "Description\n",
+        );
+        let mut readme = src.parse::<Readme>().unwrap();
+        readme.set_repostatus_badge(Badge {
+            alt: "Status".into(),
+            url: "https://www.repostatus.org/badges/latest/active.svg".into(),
+            target: "status".into(),
+        });
+        readme.set_msrv("1.80".parse().unwrap());
+        let expected = concat!(
+            "<!-- badges: start -->\n",
+            "[![Status](https://www.repostatus.org/badges/latest/active.svg)](status)\n",
+            "[![CI](ci.svg)](ci)\n",
+            "[![Minimum Supported Rust Version](https://img.shields.io/badge/MSRV-1.80-orange)](https://www.rust-lang.org)\n",
+            "<!-- badges: end -->\n\n",
+            "Description\n",
+        );
+        assert_eq!(readme.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case("<!-- no badges -->\n\nDescription\n")]
+    #[case("[![CI](ci.svg)](ci)\n<!-- not closed\n\nDescription\n")]
+    #[case("[![CI](ci.svg)](ci)\n<!-- comment --> garbage\n\nDescription\n")]
+    fn invalid_badge_comments(#[case] src: &str) {
+        assert_eq!(src.parse::<Readme>(), Err(ParseReadmeError));
     }
 
     #[test]

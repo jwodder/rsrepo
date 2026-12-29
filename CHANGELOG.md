@@ -1,5 +1,6 @@
 v0.8.0 (in development)
 -----------------------
+- Accept HTML comments in the badge section of `README.md`
 - `test.yml` template:
     - Update `codecov/codecov-action` to v7
     - Update `actions/checkout` to v7

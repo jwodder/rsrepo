@@ -6,6 +6,11 @@ Readme Format
 - One or more image hyperlinks serving as *badges*, one per line, in the form
   `[![Alt text](image-url)](link-url)`.
 
+    - HTML comments (`<!-- ... -->`) can appear on their own lines or after a
+      badge.  Comments are preserved when `rsrepo` edits the README.  Badges
+      inside comments are ignored.  At least one badge must be outside a
+      comment.
+
     - Badges with the following image URLs are recognized and treated specially
       by `rsrepo`:
 
